@@ -144,10 +144,11 @@ find_sevenzip() {
   local bin="$CACHE_DIR/7zz"
   if [[ -x "$bin" ]] && sevenzip_ok "$(sevenzip_version "$bin")"; then printf '%s\n' "$bin"; return 0; fi
   if (( DRY_RUN )); then printf '%s\n' "$bin"; return 0; fi
-  info "no 7-Zip 21.02+ on this system; fetching the static build"
+  # stdout is captured as the executable path by cmd_install.
+  info "no 7-Zip 21.02+ on this system; fetching the static build" >&2
   local tar
   tar="$CACHE_DIR/$(basename "$SEVENZIP_URL")"
-  [[ -f "$tar" ]] || fetch "$tar" "$SEVENZIP_URL"
+  [[ -f "$tar" ]] || fetch "$tar" "$SEVENZIP_URL" >&2
   check_sha256 "$tar" "$SEVENZIP_SHA256"
   tar xf "$tar" -C "$CACHE_DIR" 7zz
   chmod +x "$bin"
@@ -312,20 +313,23 @@ cmd_install() {
   [[ -f "$res/app.asar" && -d "$res/app.asar.unpacked" ]] || die "the image holds no app.asar"
 
   step "Building the native SQLite module"
-  # Granola ships a patched better-sqlite3-multiple-ciphers (it adds an
-  # updateHook method no public build has), with its full C++ source in
-  # app.asar.unpacked. Build that source. Only binding.gyp is missing from
-  # the image; npm supplies it from the release of the same version.
+  # Keep the image's JS wrapper. Some releases omit its native source.
   local mod='node_modules/better-sqlite3-multiple-ciphers'
   local src="$res/app.asar.unpacked/$mod" build="$work/build"
   local mod_ver
   mod_ver=$(node -p "require('$src/package.json').version")
   info "better-sqlite3-multiple-ciphers $mod_ver"
   cp -r "$src" "$build"
-  ( cd "$work" && npm pack "better-sqlite3-multiple-ciphers@$mod_ver" --silent >/dev/null \
-      && tar xzf better-sqlite3-multiple-ciphers-*.tgz package/binding.gyp ) \
-    || die "could not fetch binding.gyp for better-sqlite3-multiple-ciphers@$mod_ver"
-  cp "$work/package/binding.gyp" "$build/"
+  if [[ -f "$build/src/better_sqlite3.cpp" ]]; then
+    ( cd "$work" && npm pack "better-sqlite3-multiple-ciphers@$mod_ver" --silent >/dev/null \
+        && tar xzf better-sqlite3-multiple-ciphers-*.tgz package/binding.gyp ) \
+      || die "could not fetch binding.gyp for better-sqlite3-multiple-ciphers@$mod_ver"
+    cp "$work/package/binding.gyp" "$build/"
+  elif [[ "$app_ver" == 7.907.0 && "$mod_ver" == 13.2.0 ]]; then
+    prepare_sqlite_13_2 "$build" "$work"
+  else
+    die "Granola $app_ver omits the native source for better-sqlite3-multiple-ciphers $mod_ver; this combination is unsupported"
+  fi
   ( cd "$build" && CC=$CC CXX=$CXX npm_config_devdir="$CACHE_DIR/node-gyp" \
       npm exec --yes --package="$NODE_GYP" -- node-gyp rebuild --release \
         --runtime=electron --target="$el_ver" --arch=x64 --dist-url="$ELECTRON_HEADERS" ) \
@@ -370,6 +374,91 @@ cmd_install() {
 
   printf '\n%sGranola %s is installed.%s\n' "$c_bold" "$app_ver" "$c_off"
   info "launch it from the app menu, or run: $BIN_DIR/granola"
+}
+
+# Granola 7.907.0 ships the patched JS and a macOS binary, but no src/ or
+# deps/. Compile the matching npm sources with its bytecode virtual table
+# and SQLite change callback. Do not extract npm's JS or prebuilt binaries.
+prepare_sqlite_13_2() {
+  local build=$1 work=$2
+  local sqlite="$work/better-sqlite3-multiple-ciphers-13.2.0.tgz"
+  local headers="$work/node-addon-api-8.5.0.tgz"
+  ( cd "$work" && npm pack --ignore-scripts --silent better-sqlite3-multiple-ciphers@13.2.0 node-addon-api@8.5.0 >/dev/null ) \
+    || die "could not fetch the native SQLite sources and Node-API headers"
+  check_sha256 "$sqlite" dba57692448288c8fbab8a31c055e1aecd3f72d6bd88e4e571237e4b77e269ab
+  check_sha256 "$headers" d12f07c8162283b6213551855f1da8dac162331374629830b5e640f130f07910
+  tar xzf "$sqlite" -C "$build" --strip-components=1 package/binding.gyp package/src package/deps
+  mkdir -p "$build/node_modules/node-addon-api"
+  tar xzf "$headers" -C "$build/node_modules/node-addon-api" --strip-components=1
+
+  # The JS wrapper calls updateHook(fn) to register and updateHook() to clear.
+  # Release the callback on close. Row IDs follow the database's integer mode.
+  python3 -I - "$build" <<'EOF'
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+def insert_after(filename, anchor, addition):
+    path = root / filename
+    text = path.read_text()
+    if text.count(anchor) != 1:
+        sys.exit(f"unexpected SQLite source in {filename}: {anchor.strip()}")
+    path.write_text(text.replace(anchor, anchor + "\n" + addition))
+
+header = "src/objects/database.hpp"
+impl = "src/objects/database.cpp"
+insert_after("deps/defines.gypi", "    'SQLITE_ENABLE_DBSTAT_VTAB',", "    'SQLITE_ENABLE_BYTECODE_VTAB',")
+insert_after(header, "static NODE_METHOD(JS_close);", """	static NODE_METHOD(JS_updateHook);
+	static void UpdateHookCallback(void* self, int op, const char* schema, const char* table, sqlite3_int64 rowid);""")
+insert_after(header, "Napi::Reference<Napi::Value> logger;", "	Napi::FunctionReference update_hook;")
+insert_after(impl, "		open = false;", """		sqlite3_update_hook(db_handle, nullptr, nullptr);
+		update_hook.Reset();""")
+insert_after(impl, 'PrototypeMethod<Database, &Database::JS_close>("close", addon),',
+             '		PrototypeMethod<Database, &Database::JS_updateHook>("updateHook", addon),')
+with (root / impl).open("a") as out:
+    out.write("""
+NODE_METHOD(Database::JS_updateHook) {
+	UNWRAP_OR_RETURN(Database, db, info.This());
+	REQUIRE_DATABASE_OPEN(db);
+	REQUIRE_DATABASE_NOT_BUSY(db);
+	REQUIRE_DATABASE_NO_ITERATORS(db);
+	if (info.Length() == 0) {
+		sqlite3_update_hook(db->db_handle, nullptr, nullptr);
+		db->update_hook.Reset();
+	} else {
+		REQUIRE_ARGUMENT_FUNCTION(first, Napi::Function fn);
+		db->update_hook = Napi::Persistent(fn);
+		sqlite3_update_hook(db->db_handle, UpdateHookCallback, db);
+	}
+	return info.Env().Undefined();
+}
+
+void Database::UpdateHookCallback(void* self, int op, const char* schema, const char* table, sqlite3_int64 rowid) {
+	auto* db = static_cast<Database*>(self);
+	if (db->update_hook.IsEmpty() || db->was_js_error) return;
+	const char* operation;
+	switch (op) {
+		case SQLITE_INSERT: operation = "insert"; break;
+		case SQLITE_UPDATE: operation = "update"; break;
+		case SQLITE_DELETE: operation = "delete"; break;
+		default: return;
+	}
+	Napi::Env env = db->update_hook.Env();
+	Napi::HandleScope scope(env);
+	napi_value id;
+	if (db->safe_ints) id = Napi::BigInt::New(env, static_cast<int64_t>(rowid));
+	else id = Napi::Number::New(env, static_cast<double>(rowid));
+	napi_value args[] = {
+		StringFromUtf8(env, operation, -1),
+		StringFromUtf8(env, schema ? schema : "", -1),
+		StringFromUtf8(env, table ? table : "", -1),
+		id
+	};
+	SafeCall(env, db->update_hook.Value(), env.Undefined(), 4, args);
+	db->was_js_error = env.IsExceptionPending();
+}
+""")
+EOF
 }
 
 # Two string rewrites inside app.asar. Each replacement is padded with

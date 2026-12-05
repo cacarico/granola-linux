@@ -6,9 +6,8 @@ only. Its macOS disk image, however, is an Electron bundle: the app itself is
 JavaScript, and the only parts tied to macOS are the Electron runtime it is
 packed with and one native SQLite module. This script downloads that image
 from Granola's own release endpoint, pairs the JavaScript with the Linux
-Electron release of the same version, builds the SQLite module for Linux from
-the sources in the image, applies a few small fixes, and installs the result
-under your home directory with a desktop entry and a launcher.
+Electron release of the same version, builds a matching SQLite module for Linux,
+applies a few small fixes, and installs the result under your home directory with a desktop entry and a launcher.
 
 This is an unofficial compatibility project. It is not affiliated with
 Granola and it redistributes none of Granola's files: every install fetches
@@ -100,10 +99,13 @@ app as unpackaged and Granola then runs with developer tooling and a "Not
 packaged" tray menu.
 
 **The SQLite module.** Granola uses a fork of `better-sqlite3-multiple-ciphers`
-with an `updateHook` method that no published build has. The fork's C++
-source ships in the image; only `binding.gyp` is missing, and npm supplies it
-from the release of the same version. The module is compiled against the
-Electron headers for the installed runtime, with the newest `g++` of version
+with an `updateHook` method that no published build has. When the image includes the
+fork's C++ source, the installer uses it and fetches the matching build
+definition from npm.
+Granola 7.907.0 omits that source. For this release the installer verifies the
+13.2.0 npm source and Node-API headers against pinned hashes, enables the SQLite
+bytecode virtual table, and adds the update callback used by the bundled JS.
+The module is compiled against the Electron headers for the installed runtime, with the newest `g++` of version
 11 or later on the system.
 
 **The patches.**
