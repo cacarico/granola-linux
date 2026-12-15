@@ -404,7 +404,7 @@ cmd_install() {
   patch_tray_icons "$stage/resources/icons"
 
   step "Testing the build"
-  smoke_test "$stage"
+  smoke_test "$stage" "$src/build/Release/better_sqlite3.node"
 
   step "Installing to $ROOT"
   mkdir -p "$ROOT"
@@ -631,31 +631,147 @@ patch_tray_icons() {
   info "tray icon replaced with the app icon"
 }
 
-# Run the rebuilt module inside the installed Electron the way the app will:
-# open an encrypted database and check that updateHook fires.
+# Run the rebuilt module inside the installed Electron the way the app will,
+# in a worker thread like Granola's SQLite worker, with the image's own
+# JavaScript for the module. $2 is Granola's macOS binary from the image,
+# used as the reference the rebuilt one must match. A build that compiles but
+# lacks Granola's changes fails here, before anything is installed.
 smoke_test() {
-  local stage=$1
-  local mod="$stage/resources/app.asar.unpacked/node_modules/better-sqlite3-multiple-ciphers"
+  local stage=$1 ref=$2
+  local mod="$stage/resources/app.asar.unpacked/$SQLITE_MOD"
   local plugin="$stage/resources/app.asar.unpacked/node_modules/electron-click-drag-plugin"
-  local db="$CACHE_DIR/work/smoke.db"
-  # The module finds its binary through 'bindings', which lives in app.asar.
-  ELECTRON_RUN_AS_NODE=1 NODE_PATH="$stage/resources/app.asar/node_modules" "$stage/granola" -e "
-    const Database = require(process.argv[1]);
-    const db = new Database(process.argv[2]);
-    db.pragma(\"cipher='sqlcipher'\");
-    db.pragma(\"key='smoke'\");
-    db.exec('CREATE TABLE t(a)');
-    let fired = false;
-    db.updateHook(() => { fired = true; });
-    db.prepare('INSERT INTO t VALUES (1)').run();
-    if (db.prepare('SELECT count(*) c FROM t').get().c !== 1) throw new Error('insert failed');
-    if (!fired) throw new Error('updateHook did not fire');
-    db.close();
-    process.env.WAYLAND_DISPLAY = 'smoke';
-    require(process.argv[3]).startDrag(Buffer.alloc(8));
-  " "$mod/lib/index.js" "$db" "$plugin/index.js" || die "smoke test failed; the app would not start"
-  rm -f "$db"
-  info "encrypted database, updateHook and the drag stub work"
+  local test="$CACHE_DIR/work/smoke.js" db="$CACHE_DIR/work/smoke.db"
+  cat >"$test" <<'EOF'
+'use strict';
+// Written by granola-linux; see smoke_test.
+const { Worker, isMainThread, workerData } = require('worker_threads');
+if (isMainThread) {
+  const [mod, ref, db, plugin] = process.argv.slice(2);
+  new Worker(__filename, { workerData: { mod, ref, db } })
+    .on('error', (e) => { console.error(`    ${e.message}`); process.exit(1); })
+    .on('exit', (code) => {
+      if (code) process.exit(code);
+      process.env.WAYLAND_DISPLAY = 'smoke';
+      require(plugin).startDrag(Buffer.alloc(8));
+    });
+  return;
+}
+const fs = require('fs');
+const assert = require('assert');
+const { mod, ref, db: file } = workerData;
+const Database = require(`${mod}/lib/index.js`);
+const { cppdb } = require(`${mod}/lib/util.js`);
+const ok = (what) => console.log(`    ok: ${what}`);
+
+// The binary is a Linux x86-64 shared object, and loads in this Electron.
+const elf = fs.readFileSync(`${mod}/build/Release/better_sqlite3.node`);
+assert(elf.readUInt32BE(0) === 0x7f454c46 && elf[4] === 2 && elf.readUInt16LE(18) === 62,
+  'better_sqlite3.node is not an x86-64 ELF object');
+const mem = new Database(':memory:');
+ok(`ELF x86-64, loads in Electron ${process.versions.electron}`);
+
+// It is the same SQLite as Granola's binary: same source and same compile
+// options, which is where SQLITE_ENABLE_BYTECODE_VTAB shows.
+const theirs = fs.readFileSync(ref).toString('latin1');
+const id = mem.prepare('SELECT sqlite_source_id() AS id').get().id;
+assert(theirs.includes(id), `SQLite ${id} is not the SQLite in Granola's binary`);
+const opts = mem.pragma('compile_options', { simple: false })
+  .map((r) => r.compile_options).filter((o) => !o.startsWith('COMPILER='));
+// SQLite's option names start with one of these words (sqlite3azCompileOpt
+// in sqlite3.c); in Granola's binary each is a NUL-terminated string.
+const w = 'ALLOW|ATOMIC|BITMASK|BUG|CASE|CHECK|COVERAGE|DEBUG|DEFAULT|DIRECT|DISABLE|DQS|ENABLE|EXPLAIN|EXTRA|FTS3|FTS5|HAVE|HOMEGROWN|IGNORE|INLINE|INT64|INTEGRITY|LEGACY|LIKE|LOCK|LOG|MALLOC|MAX|MEMDEBUG|MIXED|MMAP|MUTEX|NEED|NO|OMIT|PERFORMANCE|POWERSAFE|PREFER|PROXY|REVERSE|RTREE|SECURE|SMALL|SORTER|STAT4|STMTJRNL|STRICT|SUBSTR|SYSTEM|TCL|TEMP|TEST|THREADSAFE|UNLINK|UNTESTABLE|USE|VDBE|WIN32|ZERO';
+const re = new RegExp(`(?<=\0)(?:(?:${w})(?:_[A-Z0-9_]*)?=[^\0]*|(?:${w})_[A-Z0-9_]*|SOUNDEX)(?=\0)`, 'g');
+const want = new Set(theirs.match(re));
+const missing = [...want].filter((o) => !opts.includes(o));
+const extra = opts.filter((o) => !want.has(o));
+assert(!missing.length && !extra.length,
+  `compile options differ from Granola's binary: missing ${missing.join(' ') || '-'}, extra ${extra.join(' ') || '-'}`);
+ok(`SQLite ${id.slice(0, 19)}, ${opts.length} compile options as in Granola's binary`);
+
+// Every native method the module's JavaScript calls exists.
+const native = mem[cppdb];
+const used = new Set();
+const lib = `${mod}/lib`;
+for (const f of [`${lib}/database.js`, ...fs.readdirSync(`${lib}/methods`).map((f) => `${lib}/methods/${f}`)]) {
+  for (const m of fs.readFileSync(f, 'utf8').matchAll(/\[cppdb\]\.(\w+)/g)) used.add(m[1]);
+}
+const absent = [...used].filter((n) => !(n in native));
+assert(!absent.length, `native methods missing: ${absent.join(', ')}`);
+ok(`all ${used.size} native methods the module calls exist`);
+mem.close();
+
+// Granola's open path: an old SQLCipher database is rekeyed to AEGIS or
+// ChaCha20, whichever the CPU suits, then reopened in WAL mode.
+const key = 'a1'.repeat(32);
+let db = new Database(file);
+db.pragma("cipher = 'sqlcipher'"); db.pragma('legacy = 4'); db.pragma(`key = "x'${key}'"`);
+db.exec('CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO notes(body) VALUES (1)');
+db.close();
+const open = () => {
+  const d = new Database(file);
+  const cipher = d.pragma('mc_aes_info', { simple: true }) === 'hardware' ? 'aegis' : 'chacha20';
+  d.pragma(`cipher = '${cipher}'`); d.pragma(`key = "raw:hex:${key}"`);
+  return [d, cipher];
+};
+let cipher;
+[db, cipher] = open();
+assert.throws(() => db.prepare('SELECT count(*) FROM sqlite_master').get(), /not a database/);
+db.pragma("temp.cipher = 'sqlcipher'"); db.pragma('temp.legacy = 4'); db.pragma(`key = "x'${key}'"`);
+db.pragma('journal_mode = DELETE'); db.pragma(`rekey = "raw:hex:${key}"`);
+db.close();
+[db, cipher] = open();
+db.pragma('journal_mode = WAL'); db.pragma('synchronous = NORMAL');
+assert.strictEqual(db.prepare('SELECT count(*) AS n FROM notes').get().n, 1);
+assert(!fs.readFileSync(file).includes('SQLite format 3'), 'the database file is not encrypted');
+ok(`SQLCipher database rekeyed to ${cipher}, encrypted on disk`);
+
+// updateHook, as Granola's 12.9.0 source defines it.
+const seen = [];
+db.updateHook((...a) => seen.push(a));
+db.prepare('INSERT INTO notes(body) VALUES (?)').run('x');
+db.prepare('UPDATE notes SET body = ? WHERE id = 2').run('y');
+db.prepare('DELETE FROM notes WHERE id = 2').run();
+assert.deepStrictEqual(seen, [['insert', 'main', 'notes', 2], ['update', 'main', 'notes', 2], ['delete', 'main', 'notes', 2]]);
+db.defaultSafeIntegers(true);
+db.prepare('INSERT INTO notes(body) VALUES (?)').run('z');
+assert.deepStrictEqual(seen[3], ['insert', 'main', 'notes', 2n]);
+db.defaultSafeIntegers(false);
+db.updateHook();
+const before = seen.length;
+db.prepare('INSERT INTO notes(body) VALUES (1)').run();
+assert.strictEqual(seen.length, before);
+assert.throws(() => db.updateHook(1), TypeError);
+// A hook that throws, or that uses the database mid-statement, fails the
+// statement that fired it. Each on its own connection: after a hook throws,
+// 12.9.0 calls no hook on that connection again.
+const hooked = (hook, error) => {
+  const d = new Database(':memory:');
+  d.exec('CREATE TABLE t(a)');
+  d.updateHook(hook(d));
+  assert.throws(() => d.exec('INSERT INTO t VALUES (1); INSERT INTO t VALUES (2)'), error);
+  d.close();
+};
+hooked(() => () => { throw new Error('thrown by the hook'); }, /thrown by the hook/);
+hooked((d) => () => d.prepare('SELECT 1'), /busy executing a query/);
+ok('updateHook reports insert, update and delete with their table; clears; fails cleanly');
+
+// tables_used(), with the query Granola's renderer runs.
+const deps = db.prepare(`SELECT DISTINCT COALESCE(m.tbl_name, tu.name) AS name, tu.wr
+  FROM tables_used(?) tu LEFT JOIN sqlite_master m
+  ON tu.type = 'index' AND m.type = 'index' AND m.name = tu.name
+  WHERE tu.type IN ('table', 'index')`).all('UPDATE notes SET body = 1 WHERE id = 1');
+assert(deps.some((r) => r.name === 'notes' && r.wr === 1), `tables_used() returned ${JSON.stringify(deps)}`);
+ok('tables_used() reports the tables a query touches');
+db.close();
+EOF
+  rm -f "$db" "$db-wal" "$db-shm"
+  # NODE_PATH: the 12.x module finds its binary through 'bindings', which
+  # lives in app.asar.
+  ELECTRON_RUN_AS_NODE=1 NODE_PATH="$stage/resources/app.asar/node_modules" \
+    "$stage/granola" "$test" "$mod" "$ref" "$db" "$plugin/index.js" \
+    || die "smoke test failed; the app would not start"
+  rm -f "$test" "$db" "$db-wal" "$db-shm"
+  info "the SQLite module matches Granola's, and the drag stub works"
 }
 
 write_launcher() {
