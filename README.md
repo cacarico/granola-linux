@@ -6,8 +6,8 @@ only. Its macOS disk image, however, is an Electron bundle: the app itself is
 JavaScript, and the only parts tied to macOS are the Electron runtime it is
 packed with and one native SQLite module. This script downloads that image
 from Granola's own release endpoint, pairs the JavaScript with the Linux
-Electron release of the same version, builds the SQLite module for Linux from
-the sources in the image, applies a few small fixes, and installs the result
+Electron release of the same version, builds Granola's variant of its SQLite
+module for Linux, applies a few small fixes, and installs the result
 under your home directory with a desktop entry and a launcher.
 
 This is an unofficial compatibility project. It is not affiliated with
@@ -36,6 +36,21 @@ make install             # installs the current release
 Start Granola from the application menu or with `~/.local/bin/granola`.
 Sign-in opens in your browser and returns to the app through a `granola://`
 link; the install registers the handler for it.
+
+## Supported releases
+
+The release Granola currently serves is installed by default, but the SQLite
+module ties each release to what this script knows how to build. Tested:
+
+| Granola | Electron | better-sqlite3-multiple-ciphers | module source            |
+| ------- | -------- | ------------------------------- | ------------------------ |
+| 7.934.2 | 45.6.1   | 13.2.0                          | npm release, patched     |
+| 7.668.3 | 44.4.2   | 12.9.0                          | Granola's, from the image |
+
+A release whose image carries the module's source builds from it. One that
+does not must ship the module version pinned in the script (13.2.0). For
+anything else the install stops before downloading Electron, names the
+module version it found, and suggests `--version` with a tested release.
 
 ## Day to day
 
@@ -99,12 +114,35 @@ renamed `granola`, because an Electron binary called `electron` reports the
 app as unpackaged and Granola then runs with developer tooling and a "Not
 packaged" tray menu.
 
-**The SQLite module.** Granola uses a fork of `better-sqlite3-multiple-ciphers`
-with an `updateHook` method that no published build has. The fork's C++
-source ships in the image; only `binding.gyp` is missing, and npm supplies it
-from the release of the same version. The module is compiled against the
-Electron headers for the installed runtime, with the newest `g++` of version
-11 or later on the system.
+**The SQLite module.** Granola's local database goes through
+`better-sqlite3-multiple-ciphers`, built with two changes no published build
+has:
+
+- `Database.updateHook(fn)`, a binding of SQLite's `sqlite3_update_hook`.
+  Granola's SQLite worker uses it to learn which tables a write touched, and
+  refreshes what shows them.
+- The compile option `SQLITE_ENABLE_BYTECODE_VTAB`, SQLite's own code for the
+  `tables_used()` function, which Granola's renderer queries to track which
+  tables a query depends on.
+
+Granola 7.668.3 and earlier ship the module's patched C++ source in the
+image, with only `binding.gyp` missing; the script builds that source, taking
+`binding.gyp` from npm's release of the same version. From the move to
+module 13.x (Granola 7.934.2 has 13.2.0), the image holds only the compiled
+macOS binary, so the earlier script stopped with
+`gyp: deps/common.gypi not found`. For such images the script now downloads
+npm's 13.2.0 release and `node-addon-api`, checks both against SHA-256 sums
+pinned in the script, removes the release's prebuilt binaries, and applies
+the two changes (`patch_sqlite_source`). The `updateHook` code is written
+for this project against the 13.x Node-API source. It follows the
+implementation in the 12.9.0 source that Granola 7.668.3's image carries, and
+it is not Granola's own 13.x source, which is not published. The script's
+comments record the one place it deliberately differs.
+
+Either way the module is compiled against the Electron headers for the
+installed runtime, with the newest `g++` of version 11 or later on the
+system. `better-sqlite3-multiple-ciphers` is MIT-licensed; its licence file
+ships with it inside the app.
 
 **The patches.**
 
@@ -126,12 +164,36 @@ Electron headers for the installed runtime, with the newest `g++` of version
   takes their place.
 
 **The safety net.** The rebuilt module and the drag stub are run inside the
-installed Electron before anything is installed: the test opens an encrypted
-database, checks that `updateHook` fires, and calls the stub under a Wayland
-display. Only then is the new app swapped into place, so a failed build never
+installed Electron, in a worker thread as Granola runs its database, before
+anything is installed. The test checks that the module is an x86-64 ELF
+object that loads; that its SQLite has the same source ID and the same
+compile options as Granola's own macOS binary in the image; that every
+native method the image's JavaScript calls exists; that an old SQLCipher
+database is rekeyed to AEGIS or ChaCha20 the way Granola does it and stays
+encrypted on disk; that `updateHook` reports inserts, updates and deletes
+with their table, can be removed, and fails the statement when the hook
+throws; and that `tables_used()` runs Granola's own dependency query. It then
+calls the drag stub under a Wayland display. A module built without
+Granola's changes fails the first of these checks that it reaches, for
+example `compile options differ from Granola's binary: missing
+ENABLE_BYTECODE_VTAB`. Only then is the new app swapped into place, so a failed build never
 replaces a working one. If the system restricts unprivileged user namespaces,
 which Chromium's sandbox needs, the script prints the root command that
 enables the setuid sandbox helper rather than running anything as root.
+
+## Testing a build
+
+To try a change without touching a working install, point the install, the
+cache and the launcher link at a scratch directory:
+
+```sh
+d=$(mktemp -d)
+GRANOLA_LINUX_HOME=$d/home GRANOLA_LINUX_CACHE=$d/cache GRANOLA_LINUX_BIN_DIR=$d/bin \
+  XDG_DATA_HOME=$d/data XDG_CONFIG_HOME=$d/config ./granola-linux install
+```
+
+The build log is in `$d/cache/work/build.log` if the build fails, and the
+smoke test prints each check as it passes.
 
 ## Safety and terms
 
@@ -143,7 +205,8 @@ Granola publishes none for its image.
 
 Granola's terms of use forbid reverse engineering its software. This project
 changes one string and one module's entry point in a copy you downloaded
-yourself. Whether that is acceptable to you is your decision.
+yourself, and builds the open-source SQLite module it uses with the two
+changes described above. Whether that is acceptable to you is your decision.
 
 ## Acknowledgements
 
